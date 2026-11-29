@@ -1,9 +1,9 @@
 # =================================================================================================
-# Contributing Authors:	    <Anyone who touched the code>
-# Email Addresses:          <Your uky.edu email addresses>
-# Date:                     <The date the file was last edited>
-# Purpose:                  <How this file contributes to the project>
-# Misc:                     <Not Required.  Anything else you might want to include>
+# Contributing Authors:	    Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
+# Email Addresses:          daniel.keetam@uky.edu, brenna.lambert@uky.edu, dmmc271@uky.edu
+# Date:                     11/29/26
+# Purpose:                  Connects to the Pong server and initializes the game.
+# Misc:                    
 # =================================================================================================
 
 import pygame
@@ -176,20 +176,27 @@ def joinServer(ip:str, port:str, errorLabel:tk.Label, app:tk.Tk) -> None:
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
     # Get the required information from your server (screen width, height & player paddle, "left or "right)
-    client.connect((ip, int(port)))
-    welcome_message= client.recv(1024).decode("utf-8").strip()
-    errorLabel.config(text=f"Server says: {welcome_message}")
-    errorLabel.update()  
+    try:
+        errorLabel.config(text="Connecting... Waiting for opponent...")
+        errorLabel.update()
+        client.connect((ip.strip(), int(port.strip())))
 
-    # Close this window and start the game with the info passed to you from the server
-    # app.withdraw()     # Hides the window (we'll kill it later)
-    # playGame(screenWidth, screenHeight, ("left"|"right"), client)  # User will be either left or right paddle
-    # app.quit()         # Kills the window
+        buffer = ""
+        while "\n" not in buffer:
+            chunk = client.recv(1024)
+            if not chunk:
+                raise ConnectionError("Server closed before game started.")
+            buffer += chunk.decode("utf-8")
 
-    close_message = client.recv(1024).decode("utf-8")
-    if (close_message.strip() == "CLOSE"):
-        client.close()      # close the socket after server says stop
-        errorLabel.config(text="Server has closed the connection. Exiting the game.")
+        start_line, _ = buffer.split("\n", 1)
+        msg_type, width_str, height_str, playerPaddle = start_line.strip().split("|")
+
+        app.withdraw()
+        playGame(int(width_str), int(height_str), playerPaddle, client)
+        app.destroy()
+    except Exception as exc:
+        client.close()
+        errorLabel.config(text=f"Error: {exc}")
         errorLabel.update()
 
 # This displays the opening screen, you don't need to edit this (but may if you like)
