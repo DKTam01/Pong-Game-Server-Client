@@ -1,17 +1,61 @@
 # =================================================================================================
 # Contributing Authors:	    Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
-# Email Addresses:          daniel.keetam@uky.edu, brenna.lambert@uky.edu, dmmc271@uky.edu
-# Date:                     11/29/26
-# Purpose:                  Connects to the Pong server and initializes the game.
-# Misc:                    
+# Email Addresses:          brenna.lambert@uky.edu, daniel.keetam@uky.edu, dmmc271@uky.edu
+# Date:                     11/28/26
+# Purpose:                  
+# Misc:                     
 # =================================================================================================
 
 import pygame
 import tkinter as tk
 import sys
 import socket
+import threading 
 
 from assets.code.helperCode import *
+ 
+import threading
+
+# =================================================================================================
+# Author:                   Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
+# Purpose:                  Continuously read state packets from the server on a background thread.
+# Pre:                      Connected TCP socket `client` and initialized `shared_state` dict/lock.
+# Post:                     Updates `shared_state` with the newest opponent paddle, ball, and score.
+# =================================================================================================
+def receive_updates(
+    client: socket.socket,
+    shared_state: dict[str, object],
+    state_lock: threading.Lock,
+    initial_buffer: str = ""
+) -> None:
+    buffer = initial_buffer
+    try:
+        while True:
+            data = client.recv(1024)
+            if not data:
+                break
+            buffer += data.decode("utf-8")
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                parts = line.strip().split("|")
+                if len(parts) == 10:
+                    msg_type, opp_y, opp_mov, bx, by, bxv, byv, ls, rs, sync_val = parts
+                    if msg_type == "STATE":
+                        with state_lock:
+                            shared_state["opp_y"] = int(float(opp_y))
+                            shared_state["opp_moving"] = opp_mov
+                            shared_state["ball_x"] = int(float(bx))
+                            shared_state["ball_y"] = int(float(by))
+                            shared_state["ball_xvel"] = float(bxv)
+                            shared_state["ball_yvel"] = float(byv)
+                            shared_state["l_score"] = int(ls)
+                            shared_state["r_score"] = int(rs)
+                            shared_state["sync"] = int(sync_val)
+                            shared_state["has_update"] = True
+    except Exception as exc:
+        print(f"Receive thread stopped: {exc}")
+
+
 
 # This is the main game loop.  For the most part, you will not need to modify this.  The sections
 # where you should add to the code are marked.  Feel free to change any part of this project
@@ -59,6 +103,25 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
     rScore = 0
 
     sync = 0
+    state_lock = threading.Lock()
+
+    shared_state: dict[str, object] = {
+        "opp_y": int(paddleStartPosY),
+        "opp_moving": "",
+        "ball_x": int(screenWidth / 2),
+        "ball_y": int(screenHeight / 2),
+        "ball_xvel": -5,
+        "ball_yvel": 0,
+        "l_score": 0,
+        "r_score": 0,
+        "sync": 0,
+        "has_update": False,
+    }
+    threading.Thread(
+        target=receive_updates,
+        args=(client, shared_state, state_lock),
+        daemon=True
+    ).start()
 
     while True:
         # Wiping the screen
@@ -80,10 +143,24 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
                 playerPaddleObj.moving = ""
 
         # =========================================================================================
-        # Your code here to send an update to the server on your paddle's information,
+        #Your code here to send an update to the server on your paddle's information,
         # where the ball is and the current score.
         # Feel free to change when the score is updated to suit your needs/requirements
-        
+        with state_lock:
+            if shared_state["has_update"]:
+                opponentPaddleObj.rect.y = int(shared_state["opp_y"])
+                opponentPaddleObj.moving = str(shared_state["opp_moving"])
+                remote_sync = int(shared_state["sync"])
+                if remote_sync > sync or (remote_sync == sync and playerPaddle == "right"):
+                    ball.rect.x = int(shared_state["ball_x"])
+                    ball.rect.y = int(shared_state["ball_y"])
+                    ball.xVel = int(shared_state["ball_xvel"])
+                    ball.yVel = int(shared_state["ball_yvel"])
+                    lScore = int(shared_state["l_score"])
+                    rScore = int(shared_state["r_score"])
+                    sync = remote_sync
+                shared_state["has_update"] = False
+
         # =========================================================================================
 
         # Update the player paddle and opponent paddle's location on the screen
@@ -152,8 +229,18 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
         # catch up (use their info)
         sync += 1
         # =========================================================================================
-        # Send your server update here at the end of the game loop to sync your game with your
+        #Send your server update here at the end of the game loop to sync your game with your
         # opponent's game
+        state_msg = (
+            f"STATE|{playerPaddleObj.rect.y}|{playerPaddleObj.moving}|"
+            f"{ball.rect.x}|{ball.rect.y}|{ball.xVel}|{ball.yVel}|"
+            f"{lScore}|{rScore}|{sync}\n"
+        )
+        try:
+            client.sendall(state_msg.encode("utf-8"))
+        except OSError:
+            pass
+
         # =========================================================================================
 
 
@@ -198,6 +285,7 @@ def joinServer(ip:str, port:str, errorLabel:tk.Label, app:tk.Tk) -> None:
         client.close()
         errorLabel.config(text=f"Error: {exc}")
         errorLabel.update()
+
 
 # This displays the opening screen, you don't need to edit this (but may if you like)
 def startScreen():

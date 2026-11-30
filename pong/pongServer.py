@@ -1,41 +1,41 @@
 # =================================================================================================
-# Contributing Authors:	    Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
+# Contributing Authors:     Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
 # Email Addresses:          daniel.keetam@uky.edu, brenna.lambert@uky.edu, dmmc271@uky.edu
-# Date:                     <11/29/2026>
-# Purpose:                  Multithreaded TCP server that pairs two Pong clients, sends initial screen/paddle settings.
-# Misc:                     Uses newline-delimited initialization messages.
+# Date:                     11/28/2026
+# Purpose:                  Multithreaded TCP server that pairs two Pong clients, sends initial
+#                           screen/paddle settings, and relays real-time game state updates.
+# Misc:                     Uses newline-delimited messages to prevent TCP packet coalescing.
 # =================================================================================================
 
 import socket
 import threading
-from xmlrpc import server
-
-# Use this file to write your server logic
-# You will need to support at least two clients
-# You will need to keep track of where on the screen (x,y coordinates) each paddle is, the score 
-# for each player and where the ball is, and relay that to each client
-# I suggest you use the sync variable in pongClient.py to determine how out of sync your two
-# clients are and take actions to resync the games
 
 HOST = "0.0.0.0"
 PORT = 5001
 SCREENWIDTH = 640
 SCREENHEIGHT = 480
 
-
-# Wait for both players before starting
+# Shared synchronization primitives and client registry
 both_connected = threading.Event()
+state_lock = threading.Lock()
+clients: dict[str, socket.socket] = {}
+
 
 # =================================================================================================
 # Author:                   Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
-# Purpose:                  Handle an individual client's connection, wait for both players, send initial setup info, and log incoming messages.
+# Purpose:                  Handle an individual client's connection, wait for both players,
+#                           send initial setup info, and relay game state updates to the opponent.
 # Pre:                      An accepted client socket with an assigned player number and side.
-# Post:                     Incoming messages are logged and the socket is closed.
+# Post:                     Client messages are relayed during gameplay and the socket is closed.
 # =================================================================================================
-
-
 def handle_client(conn: socket.socket, addr: tuple[str, int], player_num: int, player_side: str) -> None:
+    opponent_side = "right" if player_side == "left" else "left"
+    buffer = ""
+
     try:
+        with state_lock:
+            clients[player_side] = conn
+
         # Wait until both players have connected before starting the match
         both_connected.wait()
 
@@ -49,14 +49,38 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], player_num: int, p
                 print(f"Player {player_num} ({player_side}) disconnected. ({addr})")
                 break
 
-            print(f"Player {player_num}: {data.decode('utf-8')}")
+            buffer += data.decode("utf-8")
+
+            # Process complete newline-delimited packets
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                line = line.strip()
+                if not line:
+                    continue
+
+                # Forward this player's game state line to the opponent
+                with state_lock:
+                    opponent_conn = clients.get(opponent_side)
+                if opponent_conn is not None:
+                    try:
+                        opponent_conn.sendall((line + "\n").encode("utf-8"))
+                    except OSError:
+                        break
 
     except (ConnectionResetError, BrokenPipeError, OSError):
         print(f"Player {player_num} ({player_side}) connection lost. ({addr})")
 
     finally:
+        with state_lock:
+            clients.pop(player_side, None)
+            opponent_conn = clients.get(opponent_side)
+        # Notify opponent if this player disconnected mid-game
+        if opponent_conn is not None:
+            try:
+                opponent_conn.sendall(b"DISCONNECT\n")
+            except OSError:
+                pass
         conn.close()
-
 
 
 # =================================================================================================
@@ -104,33 +128,5 @@ def main() -> None:
         print("Server closed.")
 
 
-if __name__ == "__main__":
-    main()
-    # ----------- !!!testing!!! ----------------
-    # server only closes when all players leave, ctrl-c stops new players from connecting for 
-    # try:
-        # connect to the host and port, then listen for incoming connections.
-        # also print a message to the console to let the user know the server is listening
-    #    tcp_sock_server.bind((HOST, PORT))
-    #    tcp_sock_server.listen()
-    #    print(f"Server is listening on {HOST}:{PORT}")
-
-        # loop to accept incoming connections and spawn a new thread for each player
-    #    while True:
-    #        conn, addr = tcp_sock_server.accept()
-    #        thread = threading.Thread(target=handle_client, args=(conn, addr))
-    #        thread.start()
-
-    # ctrl-c to also close the listening socket
-    #except KeyboardInterrupt: 
-    #    print("\nClosing the listening socket (No more players allowed).")
-
-    # close the server socket when the server is shutting down
-    #finally:
-    #   print("Server is shutting down, all players have disconnected.")
-    #    tcp_sock_server.close()
-     # ----------- !!!testing!!! ----------------
-
-# runs the main function when the file is executed directly
 if __name__ == "__main__":
     main()
