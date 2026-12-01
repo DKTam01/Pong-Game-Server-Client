@@ -1,26 +1,28 @@
 # =================================================================================================
 # Contributing Authors:	    Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
 # Email Addresses:          brenna.lambert@uky.edu, daniel.keetam@uky.edu, dmmc271@uky.edu
-# Date:                     11/28/26
-# Purpose:                  
-# Misc:                     
+# Date:                     11/30/2026
+# Purpose:                  Pong client. Connects to the server, sends this player's paddle,
+#                           and plays a match against the other client.
+# Misc:                     The left player runs the ball and the score. The right player follows
+#                           those updates. Messages are split on newlines.
 # =================================================================================================
 
 import pygame
 import tkinter as tk
 import sys
 import socket
-import threading 
+import threading
 
 from assets.code.helperCode import *
- 
-import threading
+
 
 # =================================================================================================
 # Author:                   Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
-# Purpose:                  Continuously read state packets from the server on a background thread.
-# Pre:                      Connected TCP socket `client` and initialized `shared_state` dict/lock.
-# Post:                     Updates `shared_state` with the newest opponent paddle, ball, and score.
+# Purpose:                  Read newline-separated updates from the server on a background thread.
+# Pre:                      client is a connected TCP socket. shared_state and state_lock exist.
+# Post:                     shared_state holds the newest update, or connected is set False
+#                           when the server drops the match.
 # =================================================================================================
 def receive_updates(
     client: socket.socket,
@@ -31,37 +33,72 @@ def receive_updates(
     buffer = initial_buffer
     try:
         while True:
-            data = client.recv(1024)
-            if not data:
-                break
-            buffer += data.decode("utf-8")
+            disconnected = False
+
+            # TCP can hand us part of a message, so only use a full line.
             while "\n" in buffer:
                 line, buffer = buffer.split("\n", 1)
-                parts = line.strip().split("|")
-                if len(parts) == 10:
-                    msg_type, opp_y, opp_mov, bx, by, bxv, byv, ls, rs, sync_val = parts
-                    if msg_type == "STATE":
-                        with state_lock:
-                            shared_state["opp_y"] = int(float(opp_y))
-                            shared_state["opp_moving"] = opp_mov
-                            shared_state["ball_x"] = int(float(bx))
-                            shared_state["ball_y"] = int(float(by))
-                            shared_state["ball_xvel"] = float(bxv)
-                            shared_state["ball_yvel"] = float(byv)
-                            shared_state["l_score"] = int(ls)
-                            shared_state["r_score"] = int(rs)
-                            shared_state["sync"] = int(sync_val)
-                            shared_state["has_update"] = True
+                line = line.strip()
+                if not line:
+                    continue
+                if line == "DISCONNECT":
+                    disconnected = True
+                    break
+
+                parts = line.split("|")
+                if len(parts) != 10 or parts[0] != "STATE":
+                    continue
+                try:
+                    opp_y = int(float(parts[1]))
+                    ball_x = int(float(parts[3]))
+                    ball_y = int(float(parts[4]))
+                    ball_xvel = int(float(parts[5]))
+                    ball_yvel = int(float(parts[6]))
+                    l_score = int(parts[7])
+                    r_score = int(parts[8])
+                except ValueError:
+                    continue
+
+                with state_lock:
+                    shared_state["opp_y"] = opp_y
+                    shared_state["ball_x"] = ball_x
+                    shared_state["ball_y"] = ball_y
+                    shared_state["ball_xvel"] = ball_xvel
+                    shared_state["ball_yvel"] = ball_yvel
+                    shared_state["l_score"] = l_score
+                    shared_state["r_score"] = r_score
+                    shared_state["has_update"] = True
+
+            if disconnected:
+                with state_lock:
+                    shared_state["connected"] = False
+                break
+
+            data = client.recv(1024)
+            if not data:
+                with state_lock:
+                    shared_state["connected"] = False
+                break
+            buffer += data.decode("utf-8")
+    except OSError:
+        # The game loop closed the socket, or the other side dropped.
+        with state_lock:
+            shared_state["connected"] = False
     except Exception as exc:
         print(f"Receive thread stopped: {exc}")
+        with state_lock:
+            shared_state["connected"] = False
 
 
+# =================================================================================================
+# Author:                   Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
+# Purpose:                  Run one match. Left updates the ball and score. Right draws what
+#                           left sends and only moves their own paddle.
+# Pre:                      The server already sent the screen size and which paddle we are.
+# Post:                     The pygame window is closed and the client socket is closed.
+# =================================================================================================
+def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.socket, initialBuffer:str="") -> None:
 
-# This is the main game loop.  For the most part, you will not need to modify this.  The sections
-# where you should add to the code are marked.  Feel free to change any part of this project
-# to suit your needs.
-def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.socket) -> None:
-    
     # Pygame inits
     pygame.mixer.pre_init(44100, -16, 2, 2048)
     pygame.init()
@@ -107,19 +144,20 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
 
     shared_state: dict[str, object] = {
         "opp_y": int(paddleStartPosY),
-        "opp_moving": "",
         "ball_x": int(screenWidth / 2),
         "ball_y": int(screenHeight / 2),
         "ball_xvel": -5,
         "ball_yvel": 0,
         "l_score": 0,
         "r_score": 0,
-        "sync": 0,
         "has_update": False,
+        "connected": True,
     }
+
+    # Same socket as the game loop. This thread only receives.
     threading.Thread(
         target=receive_updates,
-        args=(client, shared_state, state_lock),
+        args=(client, shared_state, state_lock, initialBuffer),
         daemon=True
     ).start()
 
@@ -131,6 +169,10 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 pygame.quit()
+                try:
+                    client.close()
+                except OSError:
+                    pass
                 sys.exit()
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_DOWN:
@@ -143,34 +185,47 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
                 playerPaddleObj.moving = ""
 
         # =========================================================================================
-        #Your code here to send an update to the server on your paddle's information,
-        # where the ball is and the current score.
-        # Feel free to change when the score is updated to suit your needs/requirements
+        # Apply the other player's latest update. Right also copies the ball and the score,
+        # since left is the one actually running them.
+        playPoint = False
+        playBounce = False
         with state_lock:
+            connected = bool(shared_state["connected"])
             if shared_state["has_update"]:
                 opponentPaddleObj.rect.y = int(shared_state["opp_y"])
-                opponentPaddleObj.moving = str(shared_state["opp_moving"])
-                remote_sync = int(shared_state["sync"])
-                if remote_sync > sync or (remote_sync == sync and playerPaddle == "right"):
+                if playerPaddle == "right":
+                    newXVel = int(shared_state["ball_xvel"])
+                    newYVel = int(shared_state["ball_yvel"])
+                    newL = int(shared_state["l_score"])
+                    newR = int(shared_state["r_score"])
+                    if newL != lScore or newR != rScore:
+                        playPoint = True
+                    elif newXVel != ball.xVel or newYVel != ball.yVel:
+                        playBounce = True
                     ball.rect.x = int(shared_state["ball_x"])
                     ball.rect.y = int(shared_state["ball_y"])
-                    ball.xVel = int(shared_state["ball_xvel"])
-                    ball.yVel = int(shared_state["ball_yvel"])
-                    lScore = int(shared_state["l_score"])
-                    rScore = int(shared_state["r_score"])
-                    sync = remote_sync
+                    ball.xVel = newXVel
+                    ball.yVel = newYVel
+                    lScore = newL
+                    rScore = newR
                 shared_state["has_update"] = False
 
+        if playPoint:
+            pointSound.play()
+        elif playBounce:
+            bounceSound.play()
+        if not connected:
+            print("Connection lost.")
+            break
         # =========================================================================================
 
-        # Update the player paddle and opponent paddle's location on the screen
-        for paddle in [playerPaddleObj, opponentPaddleObj]:
-            if paddle.moving == "down":
-                if paddle.rect.bottomleft[1] < screenHeight-10:
-                    paddle.rect.y += paddle.speed
-            elif paddle.moving == "up":
-                if paddle.rect.topleft[1] > 10:
-                    paddle.rect.y -= paddle.speed
+        # Our paddle moves here. The other paddle is placed from the update above.
+        if playerPaddleObj.moving == "down":
+            if playerPaddleObj.rect.bottomleft[1] < screenHeight-10:
+                playerPaddleObj.rect.y += playerPaddleObj.speed
+        elif playerPaddleObj.moving == "up":
+            if playerPaddleObj.rect.topleft[1] > 10:
+                playerPaddleObj.rect.y -= playerPaddleObj.speed
 
         # If the game is over, display the win message
         if lScore > 4 or rScore > 4:
@@ -182,38 +237,47 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
         else:
 
             # ==== Ball Logic =====================================================================
-            ball.updatePos()
+            # Only the left player moves the ball. Right draws the position left sent.
+            if playerPaddle == "left":
+                ball.updatePos()
 
-            # If the ball makes it past the edge of the screen, update score, etc.
-            if ball.rect.x > screenWidth:
-                lScore += 1
-                pointSound.play()
-                ball.reset(nowGoing="left")
-            elif ball.rect.x < 0:
-                rScore += 1
-                pointSound.play()
-                ball.reset(nowGoing="right")
-                
-            # If the ball hits a paddle
-            if ball.rect.colliderect(playerPaddleObj.rect):
-                bounceSound.play()
-                ball.hitPaddle(playerPaddleObj.rect.center[1])
-            elif ball.rect.colliderect(opponentPaddleObj.rect):
-                bounceSound.play()
-                ball.hitPaddle(opponentPaddleObj.rect.center[1])
-                
-            # If the ball hits a wall
-            if ball.rect.colliderect(topWall) or ball.rect.colliderect(bottomWall):
-                bounceSound.play()
-                ball.hitWall()
-            
+                # If the ball makes it past the edge of the screen, update score, etc.
+                if ball.rect.x > screenWidth:
+                    lScore += 1
+                    pointSound.play()
+                    ball.reset(nowGoing="left")
+                elif ball.rect.x < 0:
+                    rScore += 1
+                    pointSound.play()
+                    ball.reset(nowGoing="right")
+
+                # If the ball hits a paddle, push it back out so it does not hit again next frame.
+                if ball.rect.colliderect(leftPaddle.rect):
+                    bounceSound.play()
+                    ball.hitPaddle(leftPaddle.rect.center[1])
+                    ball.rect.left = leftPaddle.rect.right
+                elif ball.rect.colliderect(rightPaddle.rect):
+                    bounceSound.play()
+                    ball.hitPaddle(rightPaddle.rect.center[1])
+                    ball.rect.right = rightPaddle.rect.left
+
+                # If the ball hits a wall
+                if ball.rect.colliderect(topWall):
+                    bounceSound.play()
+                    ball.hitWall()
+                    ball.rect.top = topWall.bottom
+                elif ball.rect.colliderect(bottomWall):
+                    bounceSound.play()
+                    ball.hitWall()
+                    ball.rect.bottom = bottomWall.top
+
             pygame.draw.rect(screen, WHITE, ball)
             # ==== End Ball Logic =================================================================
 
         # Drawing the dotted line in the center
         for i in centerLine:
             pygame.draw.rect(screen, WHITE, i)
-        
+
         # Drawing the player's new location
         for paddle in [playerPaddleObj, opponentPaddleObj]:
             pygame.draw.rect(screen, WHITE, paddle)
@@ -223,14 +287,11 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
         scoreRect = updateScore(lScore, rScore, screen, WHITE, scoreFont)
         pygame.display.update()
         clock.tick(60)
-        
-        # This number should be synchronized between you and your opponent.  If your number is larger
-        # then you are ahead of them in time, if theirs is larger, they are ahead of you, and you need to
-        # catch up (use their info)
-        sync += 1
+
         # =========================================================================================
-        #Send your server update here at the end of the game loop to sync your game with your
-        # opponent's game
+        # Send our paddle plus the ball and score we currently have.
+        # Left's copy is the one the other client should follow.
+        sync += 1
         state_msg = (
             f"STATE|{playerPaddleObj.rect.y}|{playerPaddleObj.moving}|"
             f"{ball.rect.x}|{ball.rect.y}|{ball.xVel}|{ball.yVel}|"
@@ -239,17 +300,25 @@ def playGame(screenWidth:int, screenHeight:int, playerPaddle:str, client:socket.
         try:
             client.sendall(state_msg.encode("utf-8"))
         except OSError:
-            pass
-
+            print("Connection lost.")
+            break
         # =========================================================================================
 
+    pygame.quit()
+    try:
+        client.close()
+    except OSError:
+        pass
 
 
-
-# This is where you will connect to the server to get the info required to call the game loop.  Mainly
-# the screen width, height and player paddle (either "left" or "right")
-# If you want to hard code the screen's dimensions into the code, that's fine, but you will need to know
-# which client is which
+# =================================================================================================
+# Author:                   Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
+# Purpose:                  Connect to the server, read the screen size and paddle side, then
+#                           start the match.
+# Pre:                      The server is listening on the ip and port from the join screen.
+# Post:                     The match has ended and the tk window is closed, or the label shows
+#                           why the connection failed.
+# =================================================================================================
 def joinServer(ip:str, port:str, errorLabel:tk.Label, app:tk.Tk) -> None:
     # Purpose:      This method is fired when the join button is clicked
     # Arguments:
@@ -257,9 +326,8 @@ def joinServer(ip:str, port:str, errorLabel:tk.Label, app:tk.Tk) -> None:
     # port          A string holding the port the server is using
     # errorLabel    A tk label widget, modify it's text to display messages to the user (example below)
     # app           The tk window object, needed to kill the window
-    
-    # Create a socket and connect to the server
-    # You don't have to use SOCK_STREAM, use what you think is best
+
+    # TCP so the updates stay in order.
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
     # Get the required information from your server (screen width, height & player paddle, "left or "right)
@@ -272,14 +340,16 @@ def joinServer(ip:str, port:str, errorLabel:tk.Label, app:tk.Tk) -> None:
         while "\n" not in buffer:
             chunk = client.recv(1024)
             if not chunk:
-                raise ConnectionError("Server closed before game started.")
+                raise ConnectionError("Server closed before the game started.")
             buffer += chunk.decode("utf-8")
 
-        start_line, _ = buffer.split("\n", 1)
-        msg_type, width_str, height_str, playerPaddle = start_line.strip().split("|")
+        startLine, remainder = buffer.split("\n", 1)
+        parts = startLine.strip().split("|")
+        if len(parts) != 4 or parts[0] != "START":
+            raise ConnectionError("Server sent an unexpected start message.")
 
         app.withdraw()
-        playGame(int(width_str), int(height_str), playerPaddle, client)
+        playGame(int(parts[1]), int(parts[2]), parts[3], client, remainder)
         app.destroy()
     except Exception as exc:
         client.close()
@@ -287,8 +357,13 @@ def joinServer(ip:str, port:str, errorLabel:tk.Label, app:tk.Tk) -> None:
         errorLabel.update()
 
 
-# This displays the opening screen, you don't need to edit this (but may if you like)
-def startScreen():
+# =================================================================================================
+# Author:                   Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
+# Purpose:                  Show the window that asks for the server IP and port.
+# Pre:                      The client is being started from the pong folder.
+# Post:                     The tk main loop is running.
+# =================================================================================================
+def startScreen() -> None:
     app = tk.Tk()
     app.title("Server Info")
 
@@ -319,8 +394,3 @@ def startScreen():
 
 if __name__ == "__main__":
     startScreen()
-    
-    # Uncomment the line below if you want to play the game without a server to see how it should work
-    # the startScreen() function should call playGame with the arguments given to it by the server this is
-    # here for demo purposes only
-    # playGame(640, 480,"left",socket.socket(socket.AF_INET, socket.SOCK_STREAM))

@@ -1,7 +1,7 @@
 # =================================================================================================
 # Contributing Authors:     Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
 # Email Addresses:          daniel.keetam@uky.edu, brenna.lambert@uky.edu, dmmc271@uky.edu
-# Date:                     11/28/2026
+# Date:                     11/30/2026
 # Purpose:                  Multithreaded TCP server that pairs two Pong clients, sends initial
 #                           screen/paddle settings, and relays real-time game state updates.
 # Misc:                     Uses newline-delimited messages to prevent TCP packet coalescing.
@@ -35,6 +35,9 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], player_num: int, p
     try:
         with state_lock:
             clients[player_side] = conn
+            # Second player in means the match can start.
+            if len(clients) == 2:
+                both_connected.set()
 
         # Wait until both players have connected before starting the match
         both_connected.wait()
@@ -85,10 +88,10 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], player_num: int, p
 
 # =================================================================================================
 # Author:                   Daniel Kee Tam, Brenna Lambert, McKenna McIntyre
-# Purpose:                  Bind the server TCP socket, listen for two incoming players, spawn
-#                           a worker thread for each client, and start the match once both join.
+# Purpose:                  Bind the server TCP socket and host one match at a time. Each match
+#                           gets two threads. When both players leave, wait for the next pair.
 # Pre:                      Port 5001 is available on the host machine.
-# Post:                     Both client threads finish and the server listening socket is closed.
+# Post:                     The listening socket is closed after Ctrl+C.
 # =================================================================================================
 def main() -> None:
     tcp_sock_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -97,28 +100,35 @@ def main() -> None:
     tcp_sock_server.listen(2)
     print(f"Server is listening on {HOST}:{PORT}")
 
-    threads: list[threading.Thread] = []
-
     try:
-        for player_num in range(1, 3):
-            player_side = "left" if player_num == 1 else "right"
-            conn, addr = tcp_sock_server.accept()
-            print(f"Player {player_num} ({player_side}) connected from {addr}")
+        while True:
+            both_connected.clear()
+            with state_lock:
+                clients.clear()
 
-            thread = threading.Thread(
-                target=handle_client,
-                args=(conn, addr, player_num, player_side),
-                daemon=True
-            )
-            threads.append(thread)
-            thread.start()
+            threads: list[threading.Thread] = []
+            print("Waiting for two players...")
 
-        print("Both players connected. Starting game!")
-        both_connected.set()
+            for player_num in range(1, 3):
+                player_side = "left" if player_num == 1 else "right"
+                conn, addr = tcp_sock_server.accept()
+                print(f"Player {player_num} ({player_side}) connected from {addr}")
 
-        # Keep main thread alive until both player threads complete
-        for thread in threads:
-            thread.join()
+                thread = threading.Thread(
+                    target=handle_client,
+                    args=(conn, addr, player_num, player_side),
+                    daemon=True
+                )
+                threads.append(thread)
+                thread.start()
+
+            print("Both players connected. Starting game!")
+
+            # Stay here until both player threads finish.
+            for thread in threads:
+                thread.join()
+
+            print("Match over. Ready for the next pair.")
 
     except KeyboardInterrupt:
         print("\nServer shutting down via keyboard interrupt.")

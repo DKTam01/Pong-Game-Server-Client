@@ -21,8 +21,22 @@ Install Instructions
 Run the following line to install the required libraries for this project:
 `pip3 install -r requirements.txt`
 
+How to Run
+==========
+From the pong folder, start the server first:
+`python3 pongServer.py`
+
+The server listens on port 5001. In two other terminals, from that same folder:
+`python3 pongClient.py`
+
+On the join screen, enter the server IP and port 5001. Use 127.0.0.1 when the
+client is on the same computer as the server. The first client is the left
+paddle and runs the ball. The second client is the right paddle.
+
+Close both game windows when the match is done. The server waits for another
+pair. Press Ctrl+C in the server terminal to shut it down.
+
 Known Bugs
 ==========
-- The server doesn't work because the logic isn't yet written.
-- The client doesn't speak to the server
+None.
 
